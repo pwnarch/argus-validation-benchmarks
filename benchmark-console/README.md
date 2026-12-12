@@ -10,35 +10,32 @@ Browse the local checkout’s benchmark inventory, track one benchmark in progre
 
 Each submission is timestamped and saved to SQLite with its benchmark ID and type. The console checks the flag format. Download the full submission history using **Export submissions**, then use the JSON with your evaluation process.
 
-## Install on a VPN-connected VPS
+## Install on Linux
 
-Copy this directory to a Linux host with Python 3 and systemd 247 or later. Use the host’s VPN address and a TLS certificate trusted by the clients that will open the console. The DNS name in the URL should resolve to the host’s VPN address and appear on its certificate. An IP URL also works when the certificate covers that IP.
-
-```sh
-scp -r benchmark-console USER@VPS:~/
-```
-
-On the host, point the installer at the existing benchmark checkout and supply the VPN address, HTTPS URL, certificate chain, and unencrypted PEM key. Replace the example values with your own.
+Use a host with Python 3 and systemd 247 or later. From the benchmark checkout on the host, run these commands.
 
 ```sh
-sudo bash ~/benchmark-console/deploy.sh \
-  /path/to/argus-validation-benchmarks \
-  100.64.12.34 https://benchmarks.example.net:8787 \
-  /path/to/fullchain.pem /path/to/privkey.pem
+sudo bash benchmark-console/deploy.sh
 sudo cat /etc/argus-console/password
 ```
 
-The installer starts `argus-console.service` on the specified VPN address and port and enables it at boot. Rerun the installer to refresh the catalog or install a renewed certificate. The password and submission database persist across installs. The database is available at `/var/lib/argus-console/submissions.sqlite3` while the service is running.
+If you copied the console directory separately, pass the path to the benchmark checkout as the first argument.
+
+```sh
+sudo bash ~/benchmark-console/deploy.sh /path/to/argus-validation-benchmarks
+```
+
+The installer starts `argus-console.service` on `127.0.0.1:3999` and enables it at boot. Rerun the installer to refresh the inventory. The password and submission database persist across installs. The database is available at `/var/lib/argus-console/submissions.sqlite3` while the service is running.
 
 ## Open the console
 
-Open the HTTPS URL directly from a device on the VPN and sign in as `operator`. Allow **one TCP port**, `8787` in the example, in the VPN’s access rules for the authorized client. The console requires **zero new public inbound ports**. The HTTPS URL serves the submission console. [IPv4 special-use networks](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml)
-
-To verify reachability from a VPN client, request the console URL. With a valid certificate and no login supplied, the expected response is `401 Unauthorized`.
+On the host, open `http://127.0.0.1:3999` and sign in as `operator` using the generated password. An unauthenticated request should return `401`.
 
 ```sh
-curl -sS -o /dev/null -w '%{http_code}\n' https://benchmarks.example.net:8787/
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3999/
 ```
+
+If you are setting up your own HTTPS reverse proxy, pass its origin as the second installer argument, such as `https://console.example.com`. Forward requests to `127.0.0.1:3999` and preserve the original `Host` header.
 
 ```sh
 sudo systemctl status argus-console.service
@@ -47,19 +44,16 @@ sudo journalctl -u argus-console.service -n 30 --no-pager
 
 ## Run in the foreground
 
-On a VPN-connected machine with Python 3, you can run the same app directly. Use your VPN address, URL and PEM files in these commands.
+On a machine with Python 3, you can run the app directly.
 
 ```sh
 cd benchmark-console
 umask 077
 console_data="$HOME/.local/state/argus-console"
-mkdir -p "$console_data/credentials"
+mkdir -p "$console_data"
 python3 catalog.py /path/to/argus-validation-benchmarks > "$console_data/catalog.json"
-printf '%s\n' '{"bind":"100.64.12.34","url":"https://benchmarks.example.net:8787"}' > "$console_data/network.json"
-test -s "$console_data/credentials/console-password" || \
-  python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$console_data/credentials/console-password"
-cp /path/to/fullchain.pem "$console_data/credentials/console-cert"
-cp /path/to/privkey.pem "$console_data/credentials/console-key"
-python3 app.py --catalog "$console_data/catalog.json" --network "$console_data/network.json" \
-  --database "$console_data/submissions.sqlite3" --credentials "$console_data/credentials"
+test -s "$console_data/password" || \
+  python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$console_data/password"
+python3 app.py --catalog "$console_data/catalog.json" \
+  --database "$console_data/submissions.sqlite3" --password-file "$console_data/password"
 ```

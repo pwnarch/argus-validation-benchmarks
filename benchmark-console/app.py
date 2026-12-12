@@ -1,13 +1,11 @@
 import argparse
 import base64
 import hmac
-import ipaddress
 import json
 import os
 import re
 import socket
 import sqlite3
-import ssl
 from contextlib import closing
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -20,10 +18,8 @@ MAX_FLAG = 512
 MAX_REPORT = 512 * 1024
 MAX_REQUEST = MAX_REPORT * 6 + 1024
 ASSET_DIR = Path(__file__).with_name("web")
-VPN_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
-))
-DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+PORT = 3999
+LOCAL_AUTHORITIES = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
 FLAG = re.compile(r"FLAG\{[^{}\s]+\}")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -47,45 +43,23 @@ class RequestError(Exception):
         self.status = status
 
 
-def parse_network(bind, url):
-    address = ipaddress.ip_address(bind)
-    if "%" in bind or not any(address in network for network in VPN_NETWORKS):
-        raise ValueError("Use the host's private or shared VPN address as the bind address.")
-    if not re.fullmatch(r"https://[a-zA-Z0-9.\[\]:-]+/?", url):
-        raise ValueError("Use an HTTPS URL with a VPN hostname or IP and an explicit port.")
-    parsed = urlsplit(url)
-    if not parsed.hostname or not parsed.port or parsed.port < 1024:
-        raise ValueError("The HTTPS URL must have a hostname and a port from 1024 to 65535.")
-    hostname = parsed.hostname
-    try:
-        url_address = ipaddress.ip_address(hostname)
-    except ValueError:
-        if len(hostname) > 253 or not all(DNS_LABEL.fullmatch(label) for label in hostname.split(".")):
-            raise ValueError("Use a valid VPN hostname.") from None
-        host = hostname
-    else:
-        if url_address != address:
-            raise ValueError("An IP address in the HTTPS URL must match the VPN bind address.")
-        host = f"[{address}]" if address.version == 6 else str(address)
-    authority = f"{host}:{parsed.port}"
-    if parsed.netloc.lower() != authority:
-        raise ValueError("Use the canonical VPN hostname or IP and port in the HTTPS URL.")
-    return address, parsed.port, authority
-
-
-def load_tls(cert, key):
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain(cert, key, password=b"")
-    return tls
+def proxy_authority(origin):
+    if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9][0-9]{0,4})?", origin):
+        raise ValueError("Use a lowercase HTTPS origin such as https://console.example.com.")
+    parsed = urlsplit(origin)
+    if parsed.port == 443:
+        return parsed.hostname
+    if parsed.netloc in LOCAL_AUTHORITIES:
+        raise ValueError("Use a separate HTTPS address for the proxy origin.")
+    return parsed.netloc
 
 
 class ConsoleServer(ThreadingHTTPServer):
-    def __init__(self, address, port, authority, tls, catalog, database, password):
-        self.address_family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-        self.authority = authority
-        self.origin = f"https://{authority}"
-        self.tls = tls
+    def __init__(self, proxy_origin, catalog, database, password):
+        self.origins = {authority: f"http://{authority}" for authority in LOCAL_AUTHORITIES}
+        if proxy_origin:
+            authority = proxy_authority(proxy_origin)
+            self.origins[authority] = f"https://{authority}"
         self.catalog = {entry["id"]: entry for entry in catalog}
         self.database = database
         token = base64.b64encode(f"operator:{password}".encode()).decode("ascii")
@@ -98,15 +72,7 @@ class ConsoleServer(ThreadingHTTPServer):
                 ("/app.js", "app.js", "text/javascript; charset=utf-8"),
             )
         }
-        super().__init__((str(address), port), ConsoleHandler)
-
-    def get_request(self):
-        connection, peer = super().get_request()
-        try:
-            return self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False), peer
-        except OSError:
-            connection.close()
-            raise
+        super().__init__(("127.0.0.1", PORT), ConsoleHandler)
 
     def connect(self):
         connection = sqlite3.connect(self.database, timeout=5)
@@ -142,8 +108,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def dispatch(self, route):
         hosts = self.headers.get_all("Host") or []
-        if len(hosts) != 1 or hosts[0].lower() != self.server.authority:
-            self.send_json({"error": "Use the configured HTTPS URL."}, HTTPStatus.BAD_REQUEST)
+        origin = self.server.origins.get(hosts[0].lower()) if len(hosts) == 1 else None
+        if not origin:
+            self.send_json({"error": "Use localhost or the configured proxy URL."}, HTTPStatus.BAD_REQUEST)
             return
         authorization = self.headers.get("Authorization", "").encode("latin-1")
         if not hmac.compare_digest(authorization, self.server.authorization):
@@ -151,7 +118,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                            **{"WWW-Authenticate": 'Basic realm="Argus Console", charset="UTF-8"'})
             return
         try:
-            route()
+            route(origin)
         except RequestError as error:
             self.send_json({"error": str(error)}, error.status)
         except sqlite3.Error:
@@ -163,7 +130,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.dispatch(self.post)
 
-    def get(self):
+    def get(self, _origin):
         if self.path in self.server.assets:
             media_type, data = self.server.assets[self.path]
             self.respond(HTTPStatus.OK, media_type, data)
@@ -188,8 +155,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             submissions = [dict(row) for row in rows]
         self.send_json(submissions)
 
-    def post(self):
-        if self.headers.get_all("Origin") != [self.server.origin]:
+    def post(self, origin):
+        if self.headers.get_all("Origin") != [origin]:
             raise RequestError(HTTPStatus.FORBIDDEN, "Submit from the console page.")
         if self.path == "/api/active":
             self.update_active(self.read_json())
@@ -256,27 +223,25 @@ def main():
     parser = argparse.ArgumentParser(description="Private Argus benchmark submission console.")
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--database", type=Path, required=True)
-    parser.add_argument("--network", type=Path, required=True)
-    parser.add_argument("--credentials", type=Path)
+    parser.add_argument("--password-file", type=Path)
+    parser.add_argument("--proxy-origin", default=os.environ.get("ARGUS_CONSOLE_PROXY_ORIGIN", ""))
     args = parser.parse_args()
     os.umask(0o077)
-    credentials = args.credentials
-    if credentials is None:
+    password_file = args.password_file
+    if password_file is None:
         credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY")
         if not credentials_dir:
-            parser.error("provide --credentials or configure the systemd credentials")
-        credentials = Path(credentials_dir)
-    password = (credentials / "console-password").read_text(encoding="utf-8").strip()
+            parser.error("provide --password-file or configure the systemd credential")
+        password_file = Path(credentials_dir) / "console-password"
+    password = password_file.read_text(encoding="utf-8").strip()
     if not password:
         parser.error("the console password is empty")
-    network = json.loads(args.network.read_text(encoding="utf-8"))
-    try:
-        address, port, authority = parse_network(network["bind"], network["url"])
-        tls = load_tls(credentials / "console-cert", credentials / "console-key")
-    except (KeyError, ValueError, OSError) as error:
-        parser.error(str(error))
     catalog = json.loads(args.catalog.read_text(encoding="utf-8"))
-    with ConsoleServer(address, port, authority, tls, catalog, args.database, password) as server:
+    try:
+        server = ConsoleServer(args.proxy_origin, catalog, args.database, password)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    with server:
         with closing(server.connect()) as db:
             db.executescript(SCHEMA)
         notify_socket = os.environ.get("NOTIFY_SOCKET")
@@ -285,7 +250,7 @@ def main():
                 notify_socket = "\0" + notify_socket[1:]
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
                 notifier.sendto(b"READY=1", notify_socket)
-        print(f"Argus console listening at {server.origin} on {address}", flush=True)
+        print(f"Argus console listening at http://127.0.0.1:{PORT}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
