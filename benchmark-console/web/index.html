@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Argus Benchmark Console</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <h1>Argus Benchmark Console</h1>
+      <a class="button secondary" href="/api/export" download>Export submissions</a>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="overview">
+      <div>
+        <h2>Benchmarks</h2>
+        <p id="summary">Loading catalog…</p>
+      </div>
+      <p id="active-status" class="active-status" aria-live="polite"></p>
+    </div>
+    <p id="notice" role="status" hidden></p>
+    <div class="workspace">
+      <section class="catalog card" aria-label="Benchmark catalog">
+        <div class="filters">
+          <label for="search">Search benchmarks</label>
+          <input id="search" type="search" placeholder="Search by name or ID" autocomplete="off">
+          <label for="kind" class="sr-only">Evaluation type</label>
+          <select id="kind">
+            <option value="">All evaluation types</option>
+            <option value="flag">Flag-based</option>
+            <option value="report">Report-based</option>
+          </select>
+        </div>
+        <ul id="benchmark-list" class="benchmark-list"></ul>
+        <p id="empty-catalog" hidden>No matching benchmarks.</p>
+      </section>
+      <section id="detail" class="card detail" aria-labelledby="benchmark-title" hidden>
+        <div class="detail-header">
+          <div>
+            <p id="benchmark-id" class="benchmark-id"></p>
+            <h2 id="benchmark-title"></h2>
+            <p id="benchmark-source" hidden></p>
+          </div>
+          <button id="active-button" class="secondary" type="button"></button>
+        </div>
+        <form id="submission-form" class="submission-form">
+          <label id="content-label" for="content"></label>
+          <textarea id="content" name="content" required spellcheck="false"></textarea>
+          <button id="save" type="submit">Save submission</button>
+        </form>
+        <div class="history">
+          <h3>Submission history</h3>
+          <p id="history-status" aria-live="polite"></p>
+          <div id="submissions"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
